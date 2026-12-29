@@ -1,5 +1,8 @@
 import copy
+import os
 from pyutils import Clogger
+
+from utils import file_helper as fileh
 
 from models.problem import Problem
 from models.server import Server
@@ -96,6 +99,47 @@ class Synchronizer:
         Clogger.info("Successfully removed problem {} from server {} and bucket.".format(problem.problemID, problem.serverID))
         return True
     
+    # ==============================================
+    # SERVERS
+    # ==============================================
+
+    # removes a server from every bucket, the servers dict, and deletes its config file
+    def deleteServer(self, serverID: int) -> bool:
+        if serverID not in self.servers:
+            Clogger.warn(f"Cannot delete server {serverID}: not found in servers.")
+            return False
+
+        server = self.servers[serverID]
+
+        # alerts should only be in the bucket if this setting is enabled
+        # otherwise this clears the alert intervals
+        if server.settings.contestTimeAlerts:
+            if not self.changeAlertIntervals(serverID, []):
+                Clogger.warn(f"Failed to reset alert intervals while deleting server {serverID}.")
+                return False
+
+        for problem in server.problems:
+            if problem is not None:
+                if not self.removeProblem(problem):
+                    Clogger.warn(f"Failed to remove problem {problem.problemID} while deleting server {serverID}.")
+                    return False
+
+        for bucket in self.staticTimeBucket.buckets:
+            if serverID in self.staticTimeBucket.buckets[bucket]:
+                if not self.staticTimeBucket.removeFromBucket(bucket, serverID):
+                    Clogger.warn(f"Failed to remove server {serverID} from static time bucket {bucket}.")
+                    return False
+
+        del self.servers[serverID]
+
+        path = os.path.join("data", "servers", f"{serverID}.json")
+        if fileh.fileExists(path) and not fileh.deleteFile(path):
+            Clogger.warn(f"Removed server {serverID} from memory but failed to delete {path}.")
+            return False
+
+        Clogger.info(f"Successfully deleted server {serverID}.")
+        return True
+
     # ==============================================
     # ALERT TIMES
     # ==============================================

@@ -1,3 +1,4 @@
+import os
 import time
 
 import discord
@@ -9,6 +10,8 @@ from mediators.alert_builder import AlertBuilder
 from models.alert import Alert, AlertType
 from models.app import App
 from models.server import Server
+from utils import file_helper as fileh
+from utils import json_helper as jsonh
 from utils import problem_helper as probh
 from view.alert_embed import AlertEmbed
 from view.problem_embed import ProblemEmbed
@@ -24,8 +27,12 @@ BIWEEKLY_CONTEST_INTERVAL = 2  # 30 minutes
 DAILY_PROBLEM_HOUR = 20  # 8 PM
 DAILY_PROBLEM_INTERVAL = 0  # 0 minutes
 
-def buildAlertRoleNotification(server: Server) -> str:
-    if not server.settings.useAlertRole or not server.settings.alertRoleID:
+FORBIDDEN_ALERT_COOLDOWN_SECS = 24 * 60 * 60  # DM the owner about a given broken channel at most once a day
+FORBIDDEN_DELETE_AFTER_SECS = 7 * 24 * 60 * 60  # delete a server's config once it's been blocked this long with no successful send
+BLOCKED_SERVERS_PATH = os.path.join("data", "blocked_servers.json")  # serverID -> time it was first blocked; survives restarts
+
+def buildAlertRoleNotification(server: Server | None) -> str:
+    if server is None or not server.settings.useAlertRole or not server.settings.alertRoleID:
         return ""
     return f"<@&{server.settings.alertRoleID}>"
 
@@ -33,7 +40,9 @@ class Looper(commands.Cog):
     def __init__(self, client: commands.Bot):
         self.client = client 
         self.app: App = client.app
-            
+        self.forbiddenReported: dict[int, float] = {}  # channelID -> time of last missing-permissions DM
+        self.blockedSince: dict[str, float] = self.loadBlockedSince()  # str(serverID) -> time first blocked
+
         self.mainloop.start()
         self.updateProblemset.start()
         Clogger.info("Looper cog initialized and loops started.")
@@ -105,15 +114,60 @@ class Looper(commands.Cog):
 
     # sends to a single channel. a missing-permissions error in one server is reported and
     # swallowed so it doesn't abort the alert loop for every server after it.
+    # the DM to the owner is throttled per channel so a misconfigured server can't spam it.
+    # if a server stays blocked for FORBIDDEN_DELETE_AFTER_SECS, its config is deleted since it clearly isn't being used.
     async def safeSend(self, channel, serverID, alertKind: str, **kwargs) -> bool:
+        # the server may have been auto-deleted earlier in this same alert run
+        if serverID not in self.app.servers:
+            return False
         try:
             await channel.send(**kwargs)
+            self.forbiddenReported.pop(channel.id, None)  # permissions fixed; report again if it breaks later
+            if self.blockedSince.pop(str(serverID), None) is not None:
+                self.saveBlockedSince()
             return True
         except discord.Forbidden as e:
             msg = f"Missing permissions sending {alertKind} alert to channel {channel.id} in server {serverID}: {str(e)}"
             Clogger.warn(msg)
-            await self.client.sendErrAlert(msg)
+            now = time.time()
+
+            firstBlocked = self.blockedSince.get(str(serverID))
+            if firstBlocked is None:
+                self.blockedSince[str(serverID)] = now
+                self.saveBlockedSince()
+            elif now - firstBlocked >= FORBIDDEN_DELETE_AFTER_SECS:
+                await self.deleteBlockedServer(serverID, firstBlocked)
+                return False
+
+            lastReported = self.forbiddenReported.get(channel.id)
+            if lastReported is None or now - lastReported >= FORBIDDEN_ALERT_COOLDOWN_SECS:
+                self.forbiddenReported[channel.id] = now
+                daysLeft = max(0, (FORBIDDEN_DELETE_AFTER_SECS - (now - self.blockedSince[str(serverID)])) / 86400)
+                await self.client.sendErrAlert(msg + f" (further failures for this channel are muted for 24h; server config will be auto-deleted in ~{daysLeft:.1f} days if still blocked)")
             return False
+
+    async def deleteBlockedServer(self, serverID: int, firstBlocked: float) -> None:
+        days = (time.time() - firstBlocked) / 86400
+        if self.app.synchronizer.deleteServer(serverID):
+            self.blockedSince.pop(str(serverID), None)
+            self.saveBlockedSince()
+            msg = f"Deleted config for server {serverID}: bot has been blocked from posting alerts there for {days:.1f} days."
+            Clogger.warn(msg)
+        else:
+            msg = f"Server {serverID} has been blocked for {days:.1f} days but deleting its config failed. Check the logs."
+            Clogger.error(msg)
+        await self.client.sendErrAlert(msg)
+
+    def loadBlockedSince(self) -> dict[str, float]:
+        data = jsonh.readJSON(BLOCKED_SERVERS_PATH) if fileh.fileExists(BLOCKED_SERVERS_PATH) else None
+        return data if isinstance(data, dict) else {}
+
+    def clearBlocked(self, serverID: int) -> None:
+        if self.blockedSince.pop(str(serverID), None) is not None:
+            self.saveBlockedSince()
+
+    def saveBlockedSince(self) -> None:
+        jsonh.writeJSON(BLOCKED_SERVERS_PATH, self.blockedSince)
 
     async def handleProblemAlerts(self, dow: int, hour: int, minInterval: int | None):
         serverID = None
@@ -143,6 +197,8 @@ class Looper(commands.Cog):
                 # problem = alert.info["problem"]
                 
                 server = self.app.servers.get(serverID)
+                if server is None:  # e.g. auto-deleted earlier in this run for being blocked too long
+                    continue
 
                 problemInfo = None
                 if self.app.cacheService.existsInCache(slug):

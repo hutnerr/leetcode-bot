@@ -26,6 +26,41 @@ class ServerCog(commands.Cog):
         self.app: App = client.app
         Clogger.info("ServerCog initialized")
 
+    # deletes a server's config because the bot is no longer in that server.
+    def removeGoneServer(self, serverID: int, reason: str) -> bool:
+        if serverID not in self.app.servers:
+            return False
+        if not self.app.synchronizer.deleteServer(serverID):
+            Clogger.error(f"Failed to delete config for server {serverID} ({reason}).")
+            return False
+        looper = self.client.get_cog("Looper")
+        if looper is not None:
+            looper.clearBlocked(serverID)  # so a later re-invite doesn't inherit an old blocked timestamp
+        Clogger.info(f"Deleted config for server {serverID} ({reason}).")
+        return True
+
+    # fires when the bot is kicked/banned, leaves, or the server is deleted.
+    # (temporary outages fire on_guild_unavailable instead, so they don't land here)
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild: discord.Guild):
+        Clogger.action(f"Bot was removed from server {guild.name} ({guild.id})")
+        self.removeGoneServer(guild.id, "bot removed from server")
+
+    # catches servers that removed the bot while it was offline.
+    # on_ready can fire again after reconnects; that's harmless since it only removes servers we aren't in.
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if not self.client.guilds:
+            # never wipe every config because the guild list came back empty for some reason
+            Clogger.warn("Guild list is empty on ready; skipping stale server cleanup.")
+            return
+        # unavailable (outage) guilds are still in the guild list, so they're kept
+        currentGuildIDs = {g.id for g in self.client.guilds}
+        stale = [sid for sid in list(self.app.servers) if sid not in currentGuildIDs]
+        removed = [sid for sid in stale if self.removeGoneServer(sid, "bot no longer in server at startup")]
+        if removed:
+            await self.client.sendErrAlert(f"Startup cleanup: deleted configs for {len(removed)} server(s) the bot is no longer in: {', '.join(map(str, removed))}")
+
     # serverconfig - change the settings
     @app_commands.command(name="serverconfig", description="Configure the servers settings")
     @app_commands.choices(setting = [
@@ -209,32 +244,11 @@ class ServerCog(commands.Cog):
         if server.serverID not in self.app.servers:
             raise SimpleException("SRVDEL", "Server configuration not found", "The server configuration does not exist. It may have already been deleted.")
 
-        # alerts should only be in the bucket if this setting is enabled
-        # otherwise this clears the alert intervals
-        if server.settings.contestTimeAlerts:
-            if not self.app.synchronizer.changeAlertIntervals(server.serverID, []):  # reset the alert intervals
-                raise SimpleException("SRVDEL", "Failed to reset alert intervals", "The alert intervals could not be reset.")
+        if not self.app.synchronizer.deleteServer(server.serverID):
+            raise SimpleException("SRVDEL", "Failed to delete server configuration", "The server configuration could not be fully deleted. There was an error in the backend.")
 
-        # remove all problems from server
-        for problem in server.problems:
-            if problem is not None:
-                if not self.app.synchronizer.removeProblem(problem):
-                    raise SimpleException("SRVDEL", "Failed to delete problem during server deletion", "The problem could not be deleted. It may not exist or there was an error in the backend.")
-
-        for bucket in self.app.staticTimeBucket.buckets:
-            if server.serverID in self.app.staticTimeBucket.buckets[bucket]:
-                if not self.app.staticTimeBucket.removeFromBucket(bucket, server.serverID):
-                    raise SimpleException("SRVDEL", "Failed to remove server from static time bucket", "The server could not be removed from the static time bucket. It may not exist or there was an error in the backend.")
-
-        del self.app.servers[server.serverID]  # delete the server from the dict
-        server.toJSON()  # save the server
-        path = os.path.join("data", "servers", f"{server.serverID}.json")
-        if fileh.fileExists(path):
-            if fileh.deleteFile(path):
-                embed = PositiveEmbed("Server Configuration Deleted", "The server configuration has been deleted successfully.")
-                await interaction.followup.send(embed=embed, ephemeral=True)
-            else:
-                raise SimpleException("SRVDEL", "Failed to delete server configuration file")
+        embed = PositiveEmbed("Server Configuration Deleted", "The server configuration has been deleted successfully.")
+        await interaction.followup.send(embed=embed, ephemeral=True)
             
         
     # gets the server or creates a new one if it doesnt yet exist
